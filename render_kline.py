@@ -6,21 +6,6 @@ Requires: Python 3.8+, Pillow, NumPy, FFmpeg (SciPy optional; falls back to pure
 
 import argparse
 import base64
-
-
-def resolve_audio_path(audio_path):
-    """Return (usable_audio_path, temp_path_to_cleanup). Supports raw audio or Base64 .txt/.b64."""
-    if not audio_path or not os.path.isfile(audio_path):
-        return None, None
-    if audio_path.lower().endswith((".txt", ".b64")):
-        with open(audio_path, "r", encoding="utf-8") as f:
-            raw_bytes = base64.b64decode("".join(f.read().split()))
-        tf = tempfile.NamedTemporaryFile(suffix=".aac", delete=False)
-        tf.write(raw_bytes)
-        tf.close()
-        return tf.name, tf.name
-    return audio_path, None
-
 import json
 import math
 import os
@@ -51,6 +36,7 @@ def years_span(y_start, y_end):
 
 FPS = 30
 DURATION = 116.10
+LIFE_END = 94.0
 
 BG_PALETTE = {
     "neutral": np.array([247.0, 242.0, 237.0], dtype=np.float32),
@@ -159,16 +145,37 @@ def load_fonts(serif_bold=None, serif_reg=None, sans_bold=None):
     }
 
 
-def extract_onsets(audio_path):
-    if not audio_path or not os.path.isfile(audio_path):
+def resolve_audio_path(audio_path):
+    if not audio_path:
+        return None, None
+    if not os.path.isfile(audio_path):
+        raise FileNotFoundError(f"Audio file not found: {audio_path}")
+    if not os.fspath(audio_path).lower().endswith((".txt", ".b64")):
+        return audio_path, None
+
+    with open(audio_path, "r", encoding="utf-8") as f:
+        try:
+            raw_bytes = base64.b64decode("".join(f.read().split()), validate=True)
+        except ValueError as exc:
+            raise ValueError(f"Invalid Base64 audio: {audio_path}") from exc
+    with tempfile.NamedTemporaryFile(suffix=".aac", delete=False) as decoded:
+        decoded.write(raw_bytes)
+    return decoded.name, decoded.name
+
+
+def extract_onsets(audio_path, min_duration=None):
+    if not audio_path:
         return None, 200
     tmp_wav = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
     tmp_wav.close()
     try:
-        subprocess.run(
-            ["ffmpeg", "-y", "-i", audio_path, "-ac", "1", "-ar", "22050", tmp_wav.name],
-            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        result = subprocess.run(
+            ["ffmpeg", "-v", "error", "-y", "-i", audio_path,
+             "-map", "0:a:0", "-ac", "1", "-ar", "22050", "-c:a", "pcm_s16le", tmp_wav.name],
+            capture_output=True, encoding="utf-8", errors="replace",
         )
+        if result.returncode:
+            raise ValueError(f"Cannot decode audio {audio_path}: {result.stderr.strip()}")
         with wave.open(tmp_wav.name, "rb") as wf:
             sr = wf.getframerate()
             raw = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
@@ -176,9 +183,18 @@ def extract_onsets(audio_path):
         if os.path.exists(tmp_wav.name):
             os.remove(tmp_wav.name)
 
+    audio_duration = len(raw) / sr
+    if min_duration is not None and audio_duration + 1 / FPS < min_duration:
+        raise ValueError(
+            f"Audio is {audio_duration:.2f}s, but the video needs {min_duration:.2f}s. "
+            "Use a longer track or omit --audio for a silent render."
+        )
+
     env_sr = 200
     hop = max(1, sr // env_sr)
     n_env = len(raw) // hop
+    if not n_env:
+        raise ValueError(f"Audio contains no usable samples: {audio_path}")
     if HAS_SCIPY:
         b_low, a_low = butter(2, [35 / (sr / 2), 180 / (sr / 2)], btype="band")
         low_sig = filtfilt(b_low, a_low, raw)
@@ -300,6 +316,128 @@ def draw_stamp_with_ring(img_pil, draw, text, style, cx, cy, angle, dt_since, to
     img_pil.alpha_composite(card, (int(cx - card.width // 2), int(cy - card.height // 2)))
 
 
+def require(condition, field, message):
+    if not condition:
+        raise ValueError(f"{field}: {message}")
+
+
+def is_number(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def check_row(row, size, field):
+    require(isinstance(row, list) and len(row) == size, field, f"expected an array with {size} entries")
+
+
+def validate_headlines(lines, field):
+    require(isinstance(lines, list), field, "expected an array of lines")
+    for i, line in enumerate(lines):
+        line_field = f"{field}[{i}]"
+        require(isinstance(line, list), line_field, "expected an array of text and color pairs")
+        for j, part in enumerate(line):
+            part_field = f"{line_field}[{j}]"
+            check_row(part, 2, part_field)
+            text, color = part
+            require(isinstance(text, str) and isinstance(color, str) and color in COLORS,
+                    part_field, "expected text and a known headline color")
+
+
+def validate_config(cfg):
+    require(isinstance(cfg, dict), "config", "expected a JSON object")
+    meta = cfg.get("meta")
+    require(isinstance(meta, dict), "meta", "expected an object")
+    for key in ("name_spaced", "end_name", "subtitle", "code_tag", "source_credit"):
+        require(isinstance(meta.get(key), str), f"meta.{key}", "expected text")
+    for key in ("metric_label", "peak_segment_label", "peak_label", "disclaimer"):
+        if key in meta:
+            require(isinstance(meta[key], str), f"meta.{key}", "expected text")
+
+    birth, death = meta.get("birth_year"), meta.get("death_year")
+    require(type(birth) is int and birth != 0, "meta.birth_year", "expected a nonzero integer year")
+    require(type(death) is int and death != 0 and death >= birth, "meta.death_year",
+            "expected a nonzero integer year at or after birth")
+    legacy = meta.get("legacy_year", 2026)
+    require(type(legacy) is int and legacy != 0, "meta.legacy_year", "expected a nonzero integer year")
+    seed = meta.get("seed", 1368)
+    require(type(seed) is int and seed >= 0, "meta.seed", "expected a nonnegative integer")
+    ticks = meta.get("slider_ticks")
+    require(isinstance(ticks, list) and all(type(year) is int and year != 0 and birth <= year <= death for year in ticks),
+            "meta.slider_ticks", "expected integer years within the lifespan")
+
+    duration = meta.get("duration", DURATION)
+    require(is_number(duration) and duration >= 1 / FPS, "meta.duration", "expected at least one video frame")
+
+    segments = cfg.get("segments")
+    require(isinstance(segments, list) and segments, "segments", "expected at least one segment")
+    labels = set()
+    candle_count, previous_end, previous_year = 0, 0.0, birth
+    for i, row in enumerate(segments):
+        field = f"segments[{i}]"
+        check_row(row, 9, field)
+        t0, t1, count, y0, y1, v0, v1, jitter, label = row
+        require(is_number(t0) and is_number(t1) and previous_end <= t0 < t1 <= LIFE_END, field,
+                f"expected ordered, non-overlapping times between 0 and {LIFE_END:g}s")
+        require(type(count) is int and count >= 1, field, "candle count must be a positive integer")
+        require(type(y0) is int and type(y1) is int and y0 != 0 and y1 != 0
+                and previous_year <= y0 <= y1 <= death, field,
+                "expected nondecreasing integer years within the lifespan")
+        require(all(is_number(value) and 0 <= value <= 100 for value in (v0, v1, jitter)), field,
+                "start value, end value and jitter must be numbers between 0 and 100")
+        require(label is None or isinstance(label, str), field, "event label must be text or null")
+        if label:
+            labels.add(label)
+        candle_count += count
+        previous_end, previous_year = t1, y1
+    if duration > LIFE_END:
+        require(candle_count >= 2, "segments", "at least two candles are needed for the legacy curve")
+    peak = meta.get("peak_segment_label")
+    require(not peak or peak in labels, "meta.peak_segment_label", "event label was not found in segments")
+
+    chapters = cfg.get("chapters")
+    require(isinstance(chapters, list) and chapters, "chapters", "expected at least one chapter")
+    previous_end = 0.0
+    for i, row in enumerate(chapters):
+        field = f"chapters[{i}]"
+        check_row(row, 5, field)
+        t0, t1, lines, note, mood = row
+        require(is_number(t0) and is_number(t1) and t0 == previous_end and t0 < t1 <= LIFE_END, field,
+                f"chapter must start at {previous_end:g}s and end by {LIFE_END:g}s")
+        validate_headlines(lines, f"{field}[2]")
+        require(isinstance(note, str), field, "note must be text")
+        require(isinstance(mood, str) and mood in BG_PALETTE, field, "unknown background mood")
+        previous_end = t1
+    require(previous_end >= min(LIFE_END, duration), "chapters", "chapters do not cover the life portion of the video")
+
+    stamps = cfg.get("stamps")
+    require(isinstance(stamps, list), "stamps", "expected an array")
+    for i, row in enumerate(stamps):
+        field = f"stamps[{i}]"
+        check_row(row, 7, field)
+        start, end, text, style, x, y, angle = row
+        require(is_number(start) and is_number(end) and 0 <= start < end <= 110, field,
+                "expected a start and end time within 0–110s")
+        require(isinstance(text, str) and style in ("red", "red_gold", "green", "gold", "ink"), field,
+                "expected text and a known stamp style")
+        require(all(is_number(value) for value in (x, y, angle)), field, "position and angle must be numbers")
+
+    post = cfg.get("posthumous")
+    require(isinstance(post, dict), "posthumous", "expected an object")
+    for key in ("stop_lines", "legacy_lines", "quote_lines"):
+        validate_headlines(post.get(key), f"posthumous.{key}")
+    require(isinstance(post.get("quote_src"), str), "posthumous.quote_src", "expected text")
+    pins = post.get("pins")
+    require(isinstance(pins, list), "posthumous.pins", "expected an array")
+    for i, row in enumerate(pins):
+        field = f"posthumous.pins[{i}]"
+        check_row(row, 4, field)
+        label, text, y_offset, appear = row
+        require(isinstance(label, str) and label in labels, field, "event label was not found in segments")
+        require(isinstance(text, str) and type(y_offset) is int and is_number(appear) and 0 <= appear < 110,
+                field, "expected text, an integer vertical offset and a time within the chart")
+
+    return duration
+
+
 def build_dataset(cfg, onset, env_sr):
     rng = np.random.default_rng(int(cfg["meta"].get("seed", 1368)))
     beat_times, candles, pin_idx = [], [], {}
@@ -342,11 +480,64 @@ def build_dataset(cfg, onset, env_sr):
     return np.array(beat_times, dtype=np.float32), candles, peak_k, pin_idx
 
 
-def render(cfg, audio_path, out_path, preview_dir=None, crf=24, font_serif=None, font_sans=None):
-    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-    if preview_dir:
-        os.makedirs(preview_dir, exist_ok=True)
+def render(cfg, audio_path, out_path, preview_dir=None, crf=24, font_serif=None,
+           font_sans=None, *, validate_only=False):
+    duration = validate_config(cfg)
+    if not shutil.which("ffmpeg"):
+        raise FileNotFoundError("FFmpeg was not found on PATH.")
+    total_frames = int(duration * FPS)
+    real_audio, tmp_audio = resolve_audio_path(audio_path)
+    try:
+        onset, env_sr = extract_onsets(real_audio, total_frames / FPS)
+        fonts = load_fonts(serif_bold=font_serif, serif_reg=font_serif, sans_bold=font_sans)
+        if validate_only:
+            return
+        out_path = os.path.abspath(out_path)
+        out_dir = os.path.dirname(out_path)
+        os.makedirs(out_dir, exist_ok=True)
+        if preview_dir:
+            os.makedirs(preview_dir, exist_ok=True)
 
+        with tempfile.TemporaryDirectory(dir=out_dir) as temp_dir:
+            temp_output = os.path.join(temp_dir, "video.mp4")
+            frames = render_frames(cfg, onset, env_sr, fonts, duration, total_frames, preview_dir)
+            encode_video(frames, real_audio, temp_output, total_frames / FPS, crf)
+            os.replace(temp_output, out_path)
+    finally:
+        if tmp_audio:
+            os.remove(tmp_audio)
+    print("Rendered successfully:", out_path)
+
+
+def encode_video(frames, audio_path, out_path, duration, crf):
+    cmd = [
+        "ffmpeg", "-y",
+        "-f", "rawvideo", "-vcodec", "rawvideo",
+        "-s", f"{W}x{H}", "-pix_fmt", "rgb24", "-r", str(FPS), "-i", "-",
+    ]
+    if audio_path:
+        cmd += ["-i", audio_path, "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac"]
+    cmd += [
+        "-c:v", "libx264", "-preset", "medium", "-crf", str(crf), "-pix_fmt", "yuv420p",
+        "-t", f"{duration:.9f}", "-movflags", "+faststart", out_path,
+    ]
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE) as proc:
+        try:
+            for frame in frames:
+                proc.stdin.write(frame)
+            proc.stdin.close()
+        except BrokenPipeError as exc:
+            proc.wait()
+            raise RuntimeError("FFmpeg stopped while encoding the video.") from exc
+        except BaseException:
+            if proc.poll() is None:
+                proc.kill()
+            raise
+        if proc.wait() != 0:
+            raise RuntimeError("FFmpeg encoding failed.")
+
+
+def render_frames(cfg, onset, env_sr, fonts, duration, total_frames, preview_dir):
     meta = cfg["meta"]
     chapters = cfg["chapters"]
     stamps = cfg["stamps"]
@@ -354,48 +545,29 @@ def render(cfg, audio_path, out_path, preview_dir=None, crf=24, font_serif=None,
     birth_yr = int(meta["birth_year"])
     death_yr = int(meta["death_year"])
     legacy_yr = int(meta.get("legacy_year", 2026))
-    duration = float(meta.get("duration", DURATION))
-    total_frames = int(duration * FPS)
-
-    real_audio, tmp_audio = resolve_audio_path(audio_path)
-    onset, env_sr = extract_onsets(real_audio)
     bt_arr, candles, peak_k, pin_idx = build_dataset(cfg, onset, env_sr)
     num_c = len(candles)
     closes = [c[4] for c in candles]
     ma = [sum(closes[max(0, i - 5):i + 1]) / (i - max(0, i - 5) + 1) for i in range(num_c)]
-    fonts = load_fonts(serif_bold=font_serif, serif_reg=font_serif, sans_bold=font_sans)
 
-    preview_secs = [8.0, 36.8, 48.8, 67.0, 103.0, 113.5]
+    preview_secs = [8.0, 36.8, 48.8, 67.0, 90.5, 103.0, 107.5, 113.5]
     preview_frames = {int(s * FPS): s for s in preview_secs}
 
-    cmd = [
-        "ffmpeg", "-y",
-        "-f", "rawvideo", "-vcodec", "rawvideo",
-        "-s", f"{W}x{H}", "-pix_fmt", "rgb24", "-r", str(FPS), "-i", "-",
-    ]
-    if real_audio and os.path.isfile(real_audio):
-        cmd += ["-i", real_audio, "-c:v", "libx264", "-preset", "medium", "-crf", str(crf),
-                "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-c:a", "copy", "-shortest", out_path]
-    else:
-        cmd += ["-c:v", "libx264", "-preset", "medium", "-crf", str(crf),
-                "-pix_fmt", "yuv420p", "-movflags", "+faststart", out_path]
-
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
     CH_L, CH_R, CH_T, CH_B = 58, 608, 568, 868
     VOL_T, VOL_B = 948, 1044
     cur_bg = BG_PALETTE["neutral"].copy()
     cur_ymin, cur_ymax, cur_slots = 0.0, max(24.0, float(cfg["segments"][0][5]) + 14.0), 10.0
 
     def get_state(t_sec):
-        if t_sec < 94.0:
+        if t_sec < LIFE_END:
             for t0, t1, lines, note, mood in chapters:
                 if t0 <= t_sec < t1:
                     a = min(1.0, (t_sec - t0) / 0.45, (t1 - t_sec) / 0.35)
                     return {"mode": "kline", "lines": lines, "note": note, "mood": mood,
                             "text_alpha": a, "blur_r": (1.0 - ease_out_cubic(a)) * 7.5}
         if t_sec < 99.5:
-            a = min(1.0, (t_sec - 94.0) / 0.5, (99.5 - t_sec) / 0.4)
-            return {"mode": "post_stop", "u": (t_sec - 94.0) / 5.5, "lines": post["stop_lines"],
+            a = min(1.0, (t_sec - LIFE_END) / 0.5, (99.5 - t_sec) / 0.4)
+            return {"mode": "post_stop", "u": (t_sec - LIFE_END) / 5.5, "lines": post["stop_lines"],
                     "note": "", "mood": "gold", "text_alpha": a, "blur_r": (1.0 - ease_out_cubic(a)) * 6.5}
         if t_sec < 105.0:
             a = min(1.0, (t_sec - 99.5) / 0.5, (105.0 - t_sec) / 0.4)
@@ -636,31 +808,31 @@ def render(cfg, audio_path, out_path, preview_dir=None, crf=24, font_serif=None,
         out_rgb = np.array(pil_img.convert("RGB"))
         if preview_dir and f_idx in preview_frames:
             Image.fromarray(out_rgb).save(os.path.join(preview_dir, f"f_{preview_frames[f_idx]:05.1f}s.png"))
-        proc.stdin.write(out_rgb.tobytes())
-
-    proc.stdin.close()
-    ret = proc.wait()
-    if tmp_audio and os.path.exists(tmp_audio):
-        os.remove(tmp_audio)
-    if ret != 0:
-        raise RuntimeError("FFmpeg encoding failed.")
-    print("Rendered successfully:", os.path.abspath(out_path))
+        yield out_rgb.tobytes()
 
 
 def main():
     p = argparse.ArgumentParser(description="Render a beat-synced 9:16 Life K-Line MP4 video.")
     p.add_argument("--config", required=True, help="Path to character JSON config")
     p.add_argument("--audio", default="", help="Path to BGM audio file (e.g. assets/bgm.aac)")
-    p.add_argument("--out", required=True, help="Output MP4 file path")
-    p.add_argument("--previews", default="", help="Optional directory to save 6 QA preview PNGs")
+    p.add_argument("--out", help="Output MP4 file path (required when rendering)")
+    p.add_argument("--validate-only", action="store_true", help="Check the config and inputs without rendering")
+    p.add_argument("--previews", default="", help="Optional directory for QA preview PNGs")
     p.add_argument("--crf", type=int, default=24, help="H.264 CRF quality (default: 24)")
     p.add_argument("--font-serif", default="", help="Optional explicit serif CJK font path")
     p.add_argument("--font-sans", default="", help="Optional explicit sans CJK font path")
     args = p.parse_args()
-    with open(args.config, "r", encoding="utf-8") as f:
-        cfg = json.load(f)
-    render(cfg, args.audio, args.out, args.previews or None, args.crf,
-           args.font_serif or None, args.font_sans or None)
+    if not args.validate_only and not args.out:
+        p.error("--out is required unless --validate-only is used")
+    try:
+        with open(args.config, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        render(cfg, args.audio, args.out, args.previews or None, args.crf,
+               args.font_serif or None, args.font_sans or None, validate_only=args.validate_only)
+    except (OSError, ValueError, RuntimeError, wave.Error) as exc:
+        p.exit(1, f"Error: {exc}\n")
+    if args.validate_only:
+        print("Validation passed:", args.config)
 
 
 if __name__ == "__main__":
