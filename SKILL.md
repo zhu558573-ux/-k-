@@ -1,37 +1,28 @@
 ---
 name: life-kline-video
-description: Generate beat-synced 9:16 vertical "Life K-Line" (人生K线) historical biography MP4 videos with bundled BGM, warm parchment styling, onset-snapped K-line motion, BCE/CE year support, and milestone stamps. Use whenever the user asks to create a 人生K线 video, life stock-chart animation, or beat-synced biography chart for any historical or public figure.
+description: 用人物生平生成卡拍的 9:16 人生 K 线 MP4。用户要求制作历史人物的人生 K 线、生平股价图或人物经历动画时使用。 Use for beat-synced historical biography charts and life stock-chart animations.
 ---
 
-# life-kline-video
+# Life K-Line Video
 
-Create beat-synced 9:16 vertical "Life K-Line" (人生K线) biography videos using a deterministic Python rendering engine (`Pillow` + `NumPy` + `FFmpeg`) and bundled soundtrack (`assets/bgm.aac`).
+默认模板用约 116 秒的内置配乐讲述已故人物的生平，输出 720×1280、30 fps 的 MP4。高潮窗口和身后段落按这套配乐编排。自选配乐需要覆盖成片时长，换曲后应重新核对分镜和鼓点。
 
-## Bundled Resources
+运行需要 Python 3.8+、中文字体，以及可从 PATH 调用且支持 libx264 的 FFmpeg。
 
-- `scripts/render_kline.py` - Cross-platform JSON-driven 720x1280 30fps renderer with automatic CJK font detection (Linux/macOS/Windows), BCE/CE year formatting (use negative integers like `-259` for 前259年), FFmpeg audio decoding, onset beat snapping, and 6-frame QA preview export.
-- `assets/bgm.aac` - Bundled 116.1s soundtrack with pre-measured climax windows.
-- `examples/` - Ready-to-run configs for `lishimin.json`, `zhuyuanzhang.json`, and `qinshihuang.json`.
-
-## Steps
-
-1. Verify historical dates, virtual ages (`虚岁 = year - birth_year + 1`), turning points, quote, and source credit. Use negative integers for BCE years (e.g., `-259` renders as `前259`).
-2. Author a JSON config modeled on `examples/zhuyuanzhang.json` or `examples/qinshihuang.json`, mapping key events onto the 6 climax windows:
-   - `10.5-13.0s` (15 candles): Early-life fast montage.
-   - `16.9-18.8s` (4 candles): Music Drop 1 breakthrough surge.
-   - `31.8-37.0s` (7 candles): Hi-Hat Climax 1 + `涨 停` stamp at `36.2s`.
-   - `47.6-49.0s` (3 candles): Hi-Hat Climax 2 crisis + `跌 停` stamp at `48.2s` (`mint` mood).
-   - `65.6-67.4s` (4 candles): Hi-Hat Climax 3 lifetime peak (`99.8`) + `red_gold` stamp at `66.4s`.
-   - `84.4-90.6s` (6 candles): Hi-Hat Climax 4 late-life plunge to `0.0` + `退 市` stamp at `89.8s`, then `99.8-103.0s` golden legacy curve landing on `2026`.
-3. Render with:
+1. 核对关键年份、事件和引诗出处。遇到有争议的时间或地点，用可证实的表述。把指数和高点标为叙事示意。
+2. 复制 [人物模板](examples/character-template.json) 到工作目录，填写人物与分镜。字段、默认高潮窗口和示例在 [配置参考](references/config.md)。保留最终 JSON，便于复现和修改。
+3. 先校验，再渲染。把命令中的 `<skill>` 替换为本文件所在目录。使用仓库克隆时，渲染脚本和配乐位于仓库根目录。
 
 ```bash
-python3 skills/life-kline-video/scripts/render_kline.py \
-  --config skills/life-kline-video/examples/zhuyuanzhang.json \
-  --audio skills/life-kline-video/assets/bgm.aac \
-  --out output/zhuyuanzhang.mp4 \
-  --previews output/previews \
-  --crf 24
+python -m pip install -r "<skill>/requirements.txt"
+python "<skill>/scripts/render_kline.py" --config character.json --audio "<skill>/assets/bgm.aac" --validate-only
+python "<skill>/scripts/render_kline.py" --config character.json --audio "<skill>/assets/bgm.aac" --out output/character.mp4 --previews output/previews
 ```
 
-4. Inspect the 6 preview PNGs (`8.0s`, `36.8s`, `48.8s`, `67.0s`, `103.0s`, `113.5s`) before delivering the final MP4.
+4. 检查导出的预览帧，重点看字幕、高潮印章、结局和引诗。用 FFmpeg 检查时长、画面尺寸和媒体轨，并完整解码。无声成片只检查视频轨。
+
+```bash
+ffmpeg -hide_banner -xerror -i output/character.mp4 -map 0:v:0 -map 0:a:0 -f null -
+```
+
+交付 MP4 和人物 JSON，并保留用于审阅的预览帧。使用默认模板时，成片应约 116 秒。
